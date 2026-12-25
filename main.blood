@@ -153,8 +153,9 @@ fn load_state() -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     s
 }
 
-fn play_chime() -> bool needs { std.sys.Process, std.sys.Fs } {
+fn play_chime() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let os = std.os.target()
+    let audio_path = std.sys.Env.var("POMODORO_CHIME_PATH") ?? "assets/chime.wav"
     let program = match os {
         .MacOs => "/usr/bin/afplay"
         .Linux => if std.sys.Fs.exists("/usr/bin/paplay") catch { std.sys.IoError { .. } => false } {
@@ -172,9 +173,9 @@ fn play_chime() -> bool needs { std.sys.Process, std.sys.Fs } {
         cmd.args.push("-NoProfile")
         cmd.args.push("-NonInteractive")
         cmd.args.push("-Command")
-        cmd.args.push("(New-Object System.Media.SoundPlayer 'assets/chime.wav').PlaySync()")
+        cmd.args.push("(New-Object System.Media.SoundPlayer '${audio_path}').PlaySync()")
     } else {
-        cmd.args.push("assets/chime.wav")
+        cmd.args.push(audio_path)
     }
     let options = std.sys.SpawnOptions.piped()
     options.detached = true

@@ -1,0 +1,42 @@
+name: macOS release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and build
+        run: |
+          blood check
+          blood lint main.blood
+          blood build -o build/pomodoro
+
+      - name: Package macOS app
+        run: ./scripts/package-macos.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/Pomodoro-macos-arm64.zip \
+            dist/Pomodoro-macos-arm64.zip.sha256 \
+            --verify-tag \
+            --title "Pomodoro $GITHUB_REF_NAME" \
+            --generate-notes
