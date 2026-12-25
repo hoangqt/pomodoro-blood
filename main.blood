@@ -1,0 +1,545 @@
+namespace pomodoro
+
+@derive(Copy, Eq, std.Json)
+pub enum Mode { Focus, ShortBreak, LongBreak }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    StartPause
+    Boot
+    Restart
+    Skip
+    Tick(u64)
+    PickMode(Mode)
+    ConfirmMode
+    CancelMode
+    ResetCount
+    ConfirmResetCount
+    CancelResetCount
+    Adjust(Mode, i64)
+    AdjustInterval(i64)
+    ToggleSettings
+    ToggleAutoBreaks
+    ToggleAutoFocus
+    ToggleSound
+    SaveSettings
+    CancelSettings
+    ResetDefaults
+}
+
+@derive(Copy)
+pub struct State {
+    mode: Mode = .Focus
+    focus_minutes: u64 = 25
+    short_minutes: u64 = 5
+    long_minutes: u64 = 15
+    long_interval: u64 = 4
+    round: u64 = 0
+    remaining: u64 = 1500
+    running: bool = false
+    settings_open: bool = false
+    switch_confirmation: Option<Mode> = .None
+    reset_confirmation: bool = false
+    draft_focus_minutes: u64 = 25
+    draft_short_minutes: u64 = 5
+    draft_long_minutes: u64 = 15
+    draft_long_interval: u64 = 4
+    draft_auto_breaks: bool = false
+    draft_auto_focus: bool = false
+    draft_sound_enabled: bool = true
+    auto_breaks: bool = false
+    auto_focus: bool = false
+    sound_enabled: bool = true
+    sound_failed: bool = false
+    generation: u64 = 0
+    end_at_ns: u64 = 0
+    storage_failed: bool = false
+}
+
+@derive(Copy, std.Json)
+struct Persisted {
+    pub mode: Mode = .Focus
+    pub focus_minutes: u64 = 25
+    pub short_minutes: u64 = 5
+    pub long_minutes: u64 = 15
+    pub long_interval: u64 = 4
+    pub round: u64 = 0
+    pub remaining: u64 = 1500
+    pub end_at_ns: u64 = 0
+    pub auto_breaks: bool = false
+    pub auto_focus: bool = false
+    pub sound_enabled: bool = true
+}
+
+fn save_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    "${home}/.pomodoro.json"
+}
+
+fn save_state(s: State) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let saved = Persisted {
+        mode: s.mode
+        focus_minutes: s.focus_minutes
+        short_minutes: s.short_minutes
+        long_minutes: s.long_minutes
+        long_interval: s.long_interval
+        round: s.round
+        remaining: s.remaining
+        end_at_ns: s.end_at_ns
+        auto_breaks: s.auto_breaks
+        auto_focus: s.auto_focus
+        sound_enabled: s.sound_enabled
+    }
+    match try std.sys.write_text(save_path(), std.json.encode(saved)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+fn mode_duration(s: State, mode: Mode) -> u64 {
+    match mode {
+        .Focus => s.focus_minutes * 60
+        .ShortBreak => s.short_minutes * 60
+        .LongBreak => s.long_minutes * 60
+    }
+}
+
+fn advance_expired(mut s: State) {
+    let next = if s.mode == .Focus {
+        s.round += 1
+        if s.round % s.long_interval == 0 { Mode.LongBreak } else { Mode.ShortBreak }
+    } else {
+        Mode.Focus
+    }
+    s.mode = next
+    s.remaining = mode_duration(s, next)
+    s.end_at_ns = 0
+    s.running = false
+}
+
+fn load_state() -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let raw = std.sys.Fs.read_text(save_path()) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return State {}
+    }
+    let saved = std.json.decode<Persisted>(raw) catch {
+        std.json.Bad { .. } => return State {}
+    }
+    let s = State {
+        mode: saved.mode
+        focus_minutes: std.num.clamp(saved.focus_minutes, 1u64, 180u64)
+        short_minutes: std.num.clamp(saved.short_minutes, 1u64, 60u64)
+        long_minutes: std.num.clamp(saved.long_minutes, 1u64, 120u64)
+        long_interval: std.num.clamp(saved.long_interval, 1u64, 12u64)
+        round: saved.round
+        remaining: saved.remaining
+        auto_breaks: saved.auto_breaks
+        auto_focus: saved.auto_focus
+        sound_enabled: saved.sound_enabled
+    }
+    if saved.end_at_ns > 0 {
+        let now = std.time.wall_ns().to_u64()
+        if saved.end_at_ns > now {
+            s.running = true
+            s.end_at_ns = saved.end_at_ns
+            s.generation = 1
+            s.remaining = (saved.end_at_ns - now + 999999999u64) / 1000000000u64
+        } else {
+            advance_expired(mut s)
+            s.storage_failed = !save_state(s)
+        }
+    } else {
+        s.remaining = std.num.clamp(saved.remaining, 1u64, mode_duration(s, s.mode))
+    }
+    s
+}
+
+fn play_chime() -> bool needs { std.sys.Process, std.sys.Fs } {
+    let os = std.os.target()
+    let program = match os {
+        .MacOs => "/usr/bin/afplay"
+        .Linux => if std.sys.Fs.exists("/usr/bin/paplay") catch { std.sys.IoError { .. } => false } {
+            "/usr/bin/paplay"
+        } else if std.sys.Fs.exists("/usr/bin/aplay") catch { std.sys.IoError { .. } => false } {
+            "/usr/bin/aplay"
+        } else {
+            return false
+        }
+        .Windows => "powershell.exe"
+        .Wasm => return false
+    }
+    let cmd = std.sys.command(program)
+    if os == .Windows {
+        cmd.args.push("-NoProfile")
+        cmd.args.push("-NonInteractive")
+        cmd.args.push("-Command")
+        cmd.args.push("(New-Object System.Media.SoundPlayer 'assets/chime.wav').PlaySync()")
+    } else {
+        cmd.args.push("assets/chime.wav")
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = true
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = match move spawned {
+        .Ok(child) => child
+        .Err(_) => return false
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(_) => true
+        .Err(error) => {
+            let std.sys.IoDetachError { child, error: _ } = move error
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+fn mode_minutes(s: State, mode: Mode) -> u64 {
+    match mode {
+        .Focus => s.focus_minutes
+        .ShortBreak => s.short_minutes
+        .LongBreak => s.long_minutes
+    }
+}
+
+fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Focus => "Focus"
+        .ShortBreak => "Short break"
+        .LongBreak => "Long break"
+    }
+}
+
+fn clock_text(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let secs = seconds % 60
+    let mm = if minutes < 10 { "0${minutes}" } else { "${minutes}" }
+    let ss = if secs < 10 { "0${secs}" } else { "${secs}" }
+    "${mm}:${ss}"
+}
+
+fn start_tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    s.generation += 1
+    s.running = true
+    s.end_at_ns = std.time.wall_ns().to_u64() + s.remaining * 1000000000u64
+    cmds.after(std.time.millis(250), .Tick(s.generation))
+}
+
+fn set_mode(mut s: State, mode: Mode) {
+    s.mode = mode
+    s.remaining = mode_minutes(s, mode) * 60
+    s.running = false
+    s.end_at_ns = 0
+    s.generation += 1
+}
+
+fn finish(mut s: State, mut cmds: ui.Cmds<Msg>, automatic: bool) needs { std.sys.Clock } {
+    let next = if s.mode == .Focus {
+        s.round += 1
+        if s.round % s.long_interval == 0 { Mode.LongBreak } else { Mode.ShortBreak }
+    } else {
+        Mode.Focus
+    }
+    set_mode(mut s, next)
+    let auto = if next == .Focus { s.auto_focus } else { s.auto_breaks }
+    if automatic && auto { start_tick(mut s, mut cmds) }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>, now_ns: u64) {
+    let theme = ui.Theme.light()
+    let kit_theme = ui.tokens.Theme.Light
+    let tint = match s.mode {
+        .Focus => ui.Color.from_rgb(0xfbecebu32, 1.0)
+        .ShortBreak => ui.Color.from_rgb(0xe8f3ecu32, 1.0)
+        .LongBreak => ui.Color.from_rgb(0xe7eff8u32, 1.0)
+    }
+    let root = v.style(ui.Style { bg: .Some(tint), pad: ui.Insets.all(24.0) })
+    let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.82)), border_w: 1.0, border: .Some(theme.border), radius: 18.0, pad: ui.Insets.all(22.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) })
+    let time = v.style(ui.Style { font: ui.Font.sized(72.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) })
+    let muted = v.style(ui.Style { color: .Some(theme.muted) })
+    let accent = match s.mode {
+        .Focus => ui.Color.from_rgb(0xe5484du32, 1.0)
+        .ShortBreak => ui.Color.from_rgb(0x2f9e61u32, 1.0)
+        .LongBreak => ui.Color.from_rgb(0x3784c6u32, 1.0)
+    }
+    let total = mode_duration(s, s.mode) * 1000000000u64
+    let left = if s.running && s.end_at_ns > now_ns { s.end_at_ns - now_ns } else { s.remaining * 1000000000u64 }
+    let elapsed = if total > left { total - left } else { 0 }
+    let progress_width = 472.0 * elapsed.to_f32() / total.to_f32()
+    let session = s.round + if s.mode == .Focus { 1 } else { 0 }
+    let done = if s.mode == .Focus { s.round % s.long_interval } else if s.round > 0 { ((s.round - 1) % s.long_interval) + 1 } else { 0 }
+    let action = if s.running { "Pause" } else { "Start" }
+    v.col("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
+        if !s.settings_open { v.key(.Space, ui.Mods {}, .StartPause) }
+        v.col("progress-track", ui.Box { w: .Fixed(472.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(theme.border), radius: 2.0 }) }) { mut v =>
+            v.rect("progress-fill", ui.Box { w: .Fixed(progress_width), h: .Fill, style: v.style(ui.Style { bg: .Some(accent), radius: 2.0 }) })
+        }
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.text("title", "Pomodoro", title)
+            v.space()
+            ui.kit.button(mut v, "settings", "Settings", ui.kit.ButtonStyle { kind: .Ghost }, kit_theme, .ToggleSettings)
+        }
+        if !s.settings_open {
+        v.col("timer-card", ui.Box { gap: 12.0, style: card }) { mut v =>
+        v.row("modes", ui.Box { gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            ui.kit.button(mut v, "focus", "Focus", ui.kit.ButtonStyle { kind: if s.mode == .Focus { .Primary } else { .Secondary } }, kit_theme, .PickMode(.Focus))
+            ui.kit.button(mut v, "short", "Short break", ui.kit.ButtonStyle { kind: if s.mode == .ShortBreak { .Primary } else { .Secondary } }, kit_theme, .PickMode(.ShortBreak))
+            ui.kit.button(mut v, "long", "Long break", ui.kit.ButtonStyle { kind: if s.mode == .LongBreak { .Primary } else { .Secondary } }, kit_theme, .PickMode(.LongBreak))
+        }
+        if s.switch_confirmation is .Some(next) {
+            v.row("switch-confirmation", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("switch-warning", "The timer is running. Switch anyway?", muted)
+                v.space()
+                ui.kit.button(mut v, "switch-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, kit_theme, .CancelMode)
+                ui.kit.button(mut v, "switch-confirm", "Switch", ui.kit.ButtonStyle { kind: .Primary }, kit_theme, .ConfirmMode)
+            }
+        }
+        v.text("mode", mode_name(s.mode), muted)
+        v.text("clock", clock_text(s.remaining), time)
+        v.row("session-count", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("round", "Session ${session} · ${done} of ${s.long_interval} focus sessions completed", muted)
+            ui.kit.button(mut v, "reset-count", "Reset count", ui.kit.ButtonStyle { kind: .Ghost }, kit_theme, .ResetCount)
+        }
+        v.row("cycle-dots", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            for i in 0..s.long_interval {
+                let color = if i < done { accent } else { theme.border }
+                let current = s.mode == .Focus && i == done
+                let dot_style = v.style(ui.Style { bg: .Some(if current { theme.bg } else { color }), border_w: if current { 1.5 } else { 0.0 }, border: .Some(accent), radius: 4.0 })
+                v.rect("dot-${i}", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_style })
+            }
+        }
+        v.row("controls", ui.Box { gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+            if s.running || s.remaining < mode_duration(s, s.mode) {
+                ui.kit.button(mut v, "restart", "Restart", ui.kit.ButtonStyle { kind: .Secondary }, kit_theme, .Restart)
+            } else {
+                v.space()
+            }
+            ui.kit.button(mut v, "start", action, ui.kit.ButtonStyle { kind: .Primary, size: .Lg }, kit_theme, .StartPause)
+            if s.running {
+                ui.kit.button(mut v, "skip", "Skip", ui.kit.ButtonStyle { kind: .Secondary }, kit_theme, .Skip)
+            } else {
+                v.space()
+            }
+        }
+        if s.reset_confirmation {
+            v.row("reset-confirmation", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("reset-warning", "Reset the session count?", muted)
+                v.space()
+                ui.kit.button(mut v, "reset-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, kit_theme, .CancelResetCount)
+                ui.kit.button(mut v, "reset-confirm", "Reset", ui.kit.ButtonStyle { kind: .Danger }, kit_theme, .ConfirmResetCount)
+            }
+        }
+        }
+        }
+        if s.settings_open {
+            v.col("settings-panel", ui.Box { gap: 8.0, style: card }) { mut v =>
+                v.text("settings-title", "Session lengths (minutes)", title)
+                v.row("focus-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("focus-label", "Focus: ${s.draft_focus_minutes}", muted)
+                    v.space()
+                    ui.kit.button(mut v, "focus-minus", "−", ui.kit.ButtonStyle {}, kit_theme, .Adjust(.Focus, -1))
+                    ui.kit.button(mut v, "focus-plus", "+", ui.kit.ButtonStyle {}, kit_theme, .Adjust(.Focus, 1))
+                }
+                v.row("short-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("short-label", "Short break: ${s.draft_short_minutes}", muted)
+                    v.space()
+                    ui.kit.button(mut v, "short-minus", "−", ui.kit.ButtonStyle {}, kit_theme, .Adjust(.ShortBreak, -1))
+                    ui.kit.button(mut v, "short-plus", "+", ui.kit.ButtonStyle {}, kit_theme, .Adjust(.ShortBreak, 1))
+                }
+                v.row("long-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("long-label", "Long break: ${s.draft_long_minutes}", muted)
+                    v.space()
+                    ui.kit.button(mut v, "long-minus", "−", ui.kit.ButtonStyle {}, kit_theme, .Adjust(.LongBreak, -1))
+                    ui.kit.button(mut v, "long-plus", "+", ui.kit.ButtonStyle {}, kit_theme, .Adjust(.LongBreak, 1))
+                }
+                v.row("interval-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("interval-label", "Long break every ${s.draft_long_interval} sessions", muted)
+                    v.space()
+                    ui.kit.button(mut v, "interval-minus", "−", ui.kit.ButtonStyle {}, kit_theme, .AdjustInterval(-1))
+                    ui.kit.button(mut v, "interval-plus", "+", ui.kit.ButtonStyle {}, kit_theme, .AdjustInterval(1))
+                }
+                v.row("auto-breaks-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text("auto-breaks-label", "Auto-start breaks", muted)
+                    v.space()
+                    v.col("auto-breaks-control", ui.Box { w: .Fixed(104.0), h: .Fixed(42.0) }) { mut v =>
+                        ui.kit.switch(mut v, "auto-breaks", "", s.draft_auto_breaks, .ToggleAutoBreaks, kit_theme)
+                    }
+                }
+                v.row("auto-focus-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text("auto-focus-label", "Auto-start focus", muted)
+                    v.space()
+                    v.col("auto-focus-control", ui.Box { w: .Fixed(104.0), h: .Fixed(42.0) }) { mut v =>
+                        ui.kit.switch(mut v, "auto-focus", "", s.draft_auto_focus, .ToggleAutoFocus, kit_theme)
+                    }
+                }
+                v.row("sound-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text("sound-label", "Chime when a session ends", muted)
+                    v.space()
+                    v.col("sound-control", ui.Box { w: .Fixed(104.0), h: .Fixed(42.0) }) { mut v =>
+                        ui.kit.switch(mut v, "sound", "", s.draft_sound_enabled, .ToggleSound, kit_theme)
+                    }
+                }
+                if s.sound_failed { v.text("sound-error", "Could not play the chime.", muted) }
+                v.row("settings-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "defaults", "Reset defaults", ui.kit.ButtonStyle { kind: .Ghost }, kit_theme, .ResetDefaults)
+                    v.space()
+                    ui.kit.button(mut v, "cancel-settings", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, kit_theme, .CancelSettings)
+                    ui.kit.button(mut v, "save-settings", "Save", ui.kit.ButtonStyle { kind: .Primary }, kit_theme, .SaveSettings)
+                }
+            }
+        }
+        if s.storage_failed { v.text("storage-error", "Could not save Pomodoro settings.", muted) }
+    }
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let needs_save = match msg {
+        .StartPause | .Restart | .Skip | .PickMode(_) | .ResetCount | .SaveSettings => true
+        .Tick(_) | .Boot | .Adjust(_, _) | .AdjustInterval(_) | .ToggleSettings | .ToggleAutoBreaks | .ToggleAutoFocus | .ToggleSound | .CancelSettings | .ResetDefaults | .ConfirmMode | .CancelMode | .CancelResetCount => false
+        .ConfirmResetCount => true
+    }
+    match move msg {
+        .Boot => {
+            if s.running { cmds.after(std.time.millis(250), .Tick(s.generation)) }
+        }
+        .StartPause => {
+            if s.running {
+                let now = std.time.wall_ns().to_u64()
+                s.remaining = if s.end_at_ns > now { (s.end_at_ns - now + 999999999u64) / 1000000000u64 } else { 0 }
+                s.running = false
+                s.end_at_ns = 0
+                s.generation += 1
+            } else {
+                start_tick(mut s, mut cmds)
+            }
+        }
+        .Restart => {
+            s.running = false
+            s.end_at_ns = 0
+            s.generation += 1
+            s.remaining = mode_minutes(s, s.mode) * 60
+        }
+        .Skip => finish(mut s, mut cmds, true)
+        .Tick(g) => {
+            if s.running && g == s.generation {
+                let now = std.time.wall_ns().to_u64()
+                if s.end_at_ns > now {
+                    s.remaining = (s.end_at_ns - now + 999999999u64) / 1000000000u64
+                    cmds.after(std.time.millis(250), .Tick(g))
+                } else {
+                    s.remaining = 0
+                    if s.sound_enabled { s.sound_failed = !play_chime() }
+                    finish(mut s, mut cmds, true)
+                    needs_save = true
+                }
+            }
+        }
+        .PickMode(mode) => {
+            if s.running { s.switch_confirmation = .Some(mode) } else { set_mode(mut s, mode) }
+        }
+        .ConfirmMode => {
+            if s.switch_confirmation is .Some(mode) { set_mode(mut s, mode) }
+            s.switch_confirmation = .None
+        }
+        .CancelMode => s.switch_confirmation = .None
+        .ResetCount => if s.round > 0 { s.reset_confirmation = true }
+        .ConfirmResetCount => {
+            s.round = 0
+            s.reset_confirmation = false
+        }
+        .CancelResetCount => s.reset_confirmation = false
+        .Adjust(mode, amount) => {
+            let current = match mode {
+                .Focus => s.draft_focus_minutes
+                .ShortBreak => s.draft_short_minutes
+                .LongBreak => s.draft_long_minutes
+            }
+            let maximum = match mode {
+                .Focus => 180
+                .ShortBreak => 60
+                .LongBreak => 120
+            }
+            let next = if amount < 0 {
+                if current > 1 { current - 1 } else { 1 }
+            } else if current < maximum { current + 1 } else { maximum }
+            match mode {
+                .Focus => s.draft_focus_minutes = next
+                .ShortBreak => s.draft_short_minutes = next
+                .LongBreak => s.draft_long_minutes = next
+            }
+        }
+        .AdjustInterval(amount) => {
+            if amount < 0 {
+                if s.draft_long_interval > 1 { s.draft_long_interval -= 1 }
+            } else if s.draft_long_interval < 12 {
+                s.draft_long_interval += 1
+            }
+        }
+        .ToggleSettings => {
+            s.settings_open = !s.settings_open
+            if s.settings_open {
+                s.draft_focus_minutes = s.focus_minutes
+                s.draft_short_minutes = s.short_minutes
+                s.draft_long_minutes = s.long_minutes
+                s.draft_long_interval = s.long_interval
+                s.draft_auto_breaks = s.auto_breaks
+                s.draft_auto_focus = s.auto_focus
+                s.draft_sound_enabled = s.sound_enabled
+            }
+        }
+        .ToggleAutoBreaks => s.draft_auto_breaks = !s.draft_auto_breaks
+        .ToggleAutoFocus => s.draft_auto_focus = !s.draft_auto_focus
+        .ToggleSound => s.draft_sound_enabled = !s.draft_sound_enabled
+        .ResetDefaults => {
+            s.draft_focus_minutes = 25
+            s.draft_short_minutes = 5
+            s.draft_long_minutes = 15
+            s.draft_long_interval = 4
+            s.draft_auto_breaks = false
+            s.draft_auto_focus = false
+            s.draft_sound_enabled = true
+        }
+        .CancelSettings => s.settings_open = false
+        .SaveSettings => {
+            s.focus_minutes = s.draft_focus_minutes
+            s.short_minutes = s.draft_short_minutes
+            s.long_minutes = s.draft_long_minutes
+            s.long_interval = s.draft_long_interval
+            s.auto_breaks = s.draft_auto_breaks
+            s.auto_focus = s.draft_auto_focus
+            s.sound_enabled = s.draft_sound_enabled
+            s.settings_open = false
+            if !s.running { s.remaining = mode_minutes(s, s.mode) * 60 }
+        }
+    }
+    if needs_save { s.storage_failed = !save_state(s) }
+}
+
+fn window_title(s: State) -> str {
+    "${clock_text(s.remaining)} · ${mode_name(s.mode)}"
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, window_title(s), 520.0, 620.0)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer runner.close()
+        let state = load_state()
+        let booted = false
+        while (runner.next(mut state, shell, |_id, s, mut v| draw(s, mut v, std.time.wall_ns().to_u64()), |mut s, move msg, mut cmds| {
+            update(mut s, move msg, mut cmds)
+        })) {
+            if !booted {
+                runner.send(mut state, ui.app.MAIN, .Boot, |mut s, move msg, mut cmds| {
+                    update(mut s, move msg, mut cmds)
+                })
+                booted = true
+            }
+        }
+        0
+    }
+}
